@@ -21,6 +21,7 @@
 - On user-stream loss, live strategies pause and the engine cancels all orders. After reconnect, recent authenticated trade history is replayed idempotently by trade ID and open orders are checked before strategies resume. Planned resubscriptions retain still-live quotes tracked by this process; unexpected active-market orders keep the engine paused.
 - Added fee-inclusive average cost, realized/unrealized PnL, conservative best-bid marking, a daily loss breaker over realized plus unrealized PnL, and pending maker-buy exposure in inventory checks.
 - Added rotating JSONL logs and periodic execution telemetry.
+- Added an atomic, wallet-bound live risk-state checkpoint for realized daily PnL and sticky safety halts. A corrupt or mismatched checkpoint fails closed; the state directory is git-ignored.
 
 ## Remaining limits and assumptions
 
@@ -29,7 +30,7 @@
 - FOK batching does not remove leg risk. A later failed user trade halts the process but does not silently rewrite prior inventory; perform account reconciliation before restarting.
 - Metrics report local book-update age, not true network transit latency. “Estimated spread capture” uses the current local microprice as a mark.
 - `MAX_ACTIVE_MARKETS` defaults to 50 to bound subscriptions and metadata requests; tune only after checking venue limits and machine capacity.
-- Position seeding depends on the Data API's current open-position view and is not a full ledger reconciliation. The daily loss accumulator resets on process restart, and resolved/closed-position PnL is not rebuilt.
+- Position seeding depends on the Data API's current open-position view and is not a full ledger reconciliation. The daily PnL checkpoint only accounts for this engine's observed fills; activity outside the process is not reconstructed, and resolved/closed-position PnL is not rebuilt.
 - Existing orders in active tracked markets deliberately block live startup instead of being cancelled or adopted. Orders in other markets are outside this engine's managed scope.
 - A user-stream outage triggers account-wide `cancel_all()`. The trade-history replay repairs fills missed by this process, but cannot guarantee atomic two-leg FOK execution or reconcile an already FAILED trade; that still requires manual account reconciliation.
 - The code has not been live-traded. Unit tests are supplied but have not been run in this turn.
