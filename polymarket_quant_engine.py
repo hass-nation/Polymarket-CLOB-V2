@@ -42,6 +42,7 @@ CLOB_HOST = "https://clob.polymarket.com"
 GAMMA_URL = "https://gamma-api.polymarket.com/markets"
 MARKET_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 USER_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/user"
+DATA_API_POSITIONS_URL = "https://data-api.polymarket.com/positions"
 DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() in {"1", "true", "yes", "on"}
 MIN_LIQUIDITY_USDC = float(os.getenv("MIN_LIQUIDITY_USDC", "10000"))
 MIN_VOLUME_24H_USDC = float(os.getenv("MIN_VOLUME_24H_USDC", "1000"))
@@ -369,6 +370,49 @@ class TradingEngine:
         self._last_user_trade_ts = int(time.time())
         self._trading_started_at = time.monotonic()
 
+    async def _sync_initial_positions(self) -> None:
+        """Seed active account inventory before enabling any live strategy."""
+        if self._http is None:
+            raise RuntimeError("HTTP client is not initialized")
+        user = os.getenv("POLY_FUNDER_ADDRESS", "").strip()
+        if not user:
+            raise RuntimeError("Live inventory sync requires POLY_FUNDER_ADDRESS")
+        offset = 0
+        rows: list[dict[str, Any]] = []
+        page_size = 500
+        while True:
+            response = await self._http.get(
+                DATA_API_POSITIONS_URL,
+                params={"user": user, "limit": page_size, "offset": offset, "sizeThreshold": 0},
+            )
+            response.raise_for_status()
+            page = response.json()
+            if not isinstance(page, list):
+                raise RuntimeError("Polymarket positions endpoint returned an invalid payload")
+            if any(not isinstance(item, dict) for item in page):
+                raise RuntimeError("Polymarket positions endpoint returned a malformed row")
+            rows.extend(page)
+            if len(page) < page_size:
+                break
+            offset += len(page)
+            if offset >= 10000:
+                raise RuntimeError("Position pagination safety limit reached; refusing to trade on partial inventory")
+
+        positions: dict[str, Position] = {}
+        for row in rows:
+            token = str(row.get("asset", row.get("asset_id", row.get("token_id", ""))))
+            if not token:
+                raise RuntimeError("Position row is missing its outcome token id")
+            quantity = _number(row.get("size"))
+            average_cost = _number(row.get("avgPrice", row.get("avg_price")))
+            if quantity < 0 or average_cost < 0 or average_cost > 1:
+                raise RuntimeError(f"Invalid position values returned for token {token}")
+            if quantity > 0:
+                positions[token] = Position(quantity=quantity, average_cost=average_cost)
+
+        self.portfolio.positions = positions
+        LOG.info("Initial account inventory synchronized: %d open token positions", len(positions))
+
     async def initialize_client(self) -> None:
         if DRY_RUN:
             LOG.info("DRY_RUN enabled; skipping authenticated CLOB client initialization")
@@ -559,6 +603,12 @@ class TradingEngine:
         delay = 1.0
         while not self.stop_event.is_set():
             try:
+                while not self.markets and not self.stop_event.is_set():
+                    await asyncio.sleep(0.25)
+                if self.stop_event.is_set():
+                    return
+                if not self._user_stream_ever_connected:
+                    await self._sync_initial_positions()
                 condition_ids = list(self.markets)
                 async with websockets.connect(USER_WS, ping_interval=None, close_timeout=5) as ws:
                     await ws.send(json.dumps({
