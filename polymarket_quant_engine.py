@@ -328,10 +328,13 @@ class TradingEngine:
         self._trading_started_at = time.monotonic()
 
     async def initialize_client(self) -> None:
+        if DRY_RUN:
+            LOG.info("DRY_RUN enabled; skipping authenticated CLOB client initialization")
+            return
         private_key = os.getenv("POLY_PRIVATE_KEY", "").strip()
         funder = os.getenv("POLY_FUNDER_ADDRESS", "").strip()
         if not private_key or not funder:
-            raise RuntimeError("Set POLY_PRIVATE_KEY and POLY_FUNDER_ADDRESS in .env")
+            raise RuntimeError("Live mode requires POLY_PRIVATE_KEY and POLY_FUNDER_ADDRESS in .env")
         signature_type = int(os.getenv("POLY_SIGNATURE_TYPE", "2"))
         # SDK network methods are synchronous; derive L2 credentials off-loop.
         l1_client = ClobClient(CLOB_HOST, chain_id=CHAIN_ID, key=private_key,
@@ -445,7 +448,12 @@ class TradingEngine:
                     market.tick_size = Decimal(str(msg.get("new_tick_size", market.tick_size)))
 
     async def user_stream(self) -> None:
-        assert self.client is not None and self.client.creds is not None
+        if DRY_RUN:
+            LOG.info("DRY_RUN enabled; authenticated user stream is disabled")
+            await self.stop_event.wait()
+            return
+        if self.client is None or self.client.creds is None:
+            raise RuntimeError("Authenticated user stream requires an initialized CLOB client")
         creds = self.client.creds
         delay = 1.0
         while not self.stop_event.is_set():
