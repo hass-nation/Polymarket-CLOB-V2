@@ -348,7 +348,8 @@ class ExampleOddsFeedConnector:
 
 
 class TradingEngine:
-    def __init__(self) -> None:
+    def __init__(self, probability_provider: ExternalProbabilityProvider | None = None) -> None:
+        self.probability_provider = probability_provider or ExampleOddsFeedConnector()
         self.markets: dict[str, Market] = {}
         self.books: dict[str, OrderBook] = {}
         self.token_market: dict[str, Market] = {}
@@ -1038,7 +1039,7 @@ class TradingEngine:
                 loop.add_signal_handler(sig, self.stop_event.set)
             except (NotImplementedError, RuntimeError):
                 pass
-        connector = ExampleOddsFeedConnector()
+        connector = self.probability_provider
         tasks = [
             asyncio.create_task(self.discover_forever(), name="gamma-discovery"),
             asyncio.create_task(self.market_stream(), name="market-websocket"),
