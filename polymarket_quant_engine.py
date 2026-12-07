@@ -536,7 +536,12 @@ class TradingEngine:
         self.client = ClobClient(CLOB_HOST, chain_id=CHAIN_ID, key=private_key, creds=creds,
                                  signature_type=signature_type, funder=funder)
         if not DRY_RUN:
-            self._restore_risk_state(funder)
+            try:
+                self._restore_risk_state(funder)
+            except Exception:
+                # Invalid or foreign risk state must never leave old live orders unattended.
+                await self._cancel_all()
+                raise
             # Check write access before any live strategy can become ready.
             await self._persist_risk_state()
         LOG.info("Derived CLOB L2 credentials for Polygon chain %d", CHAIN_ID)
