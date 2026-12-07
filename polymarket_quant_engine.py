@@ -289,18 +289,24 @@ class RiskManager:
             self.halted, self.reason = True, "daily realized and unrealized loss limit reached"
         return self.halted
 
-    def allows_buy(self, market: Market, token_id: str, price: float, size: float) -> bool:
+    def allows_buy(
+        self,
+        market: Market,
+        token_id: str,
+        price: float,
+        size: float,
+        pending_token_size: float = 0.0,
+        pending_net: float = 0.0,
+    ) -> bool:
         if self.halted or self.check_daily_loss(self.portfolio.unrealized_pnl) or price <= 0 or size <= 0:
             return False
         if price * size > MAX_USDC_PER_ORDER + 1e-9:
             return False
-        # Bound each outcome's gross position too; a perfectly hedged YES/NO pair
-        # has near-zero net exposure but still consumes capital and order capacity.
         token_position = self.portfolio.positions.get(token_id, Position()).quantity
-        if token_position + size > MAX_NET_INVENTORY:
+        if token_position + pending_token_size + size > MAX_NET_INVENTORY:
             return False
         signed_delta = size if token_id == market.yes_token else -size
-        return abs(self.portfolio.net_for_market(market) + signed_delta) <= MAX_NET_INVENTORY
+        return abs(self.portfolio.net_for_market(market) + pending_net + signed_delta) <= MAX_NET_INVENTORY
 
 
 class ExternalProbabilityProvider(Protocol):
@@ -689,6 +695,24 @@ class TradingEngine:
             return None
         return probability
 
+    def _pending_buy_exposure(self, market: Market, token_id: str) -> tuple[float, float]:
+        token_pending = 0.0
+        net_pending = 0.0
+        for order in self.open_orders.values():
+            if order.side != "BUY":
+                continue
+            if order.token_id == token_id:
+                token_pending += order.size
+            if order.token_id == market.yes_token:
+                net_pending += order.size
+            elif order.token_id == market.no_token:
+                net_pending -= order.size
+        return token_pending, net_pending
+
+    def _allows_buy(self, market: Market, token_id: str, price: float, size: float) -> bool:
+        pending_token, pending_net = self._pending_buy_exposure(market, token_id)
+        return self.risk.allows_buy(market, token_id, price, size, pending_token, pending_net)
+
     def _fresh_top(self, token_id: str) -> tuple[tuple[Decimal, Decimal] | None, tuple[Decimal, Decimal] | None] | None:
         book = self.books.get(token_id)
         if not book or not book.is_fresh(STALE_BOOK_TIMEOUT_SEC):
@@ -798,9 +822,9 @@ class TradingEngine:
                             continue
                         size = min(float(ya[1]), float(na[1]), MAX_USDC_PER_ORDER / float(ya[0]), MAX_USDC_PER_ORDER / float(na[0]))
                         size = min(size, MAX_NET_INVENTORY)
-                        if size <= 0 or not self.risk.allows_buy(market, market.yes_token, float(ya[0]), size):
+                        if size <= 0 or not self._allows_buy(market, market.yes_token, float(ya[0]), size):
                             continue
-                        if not self.risk.allows_buy(market, market.no_token, float(na[0]), size):
+                        if not self._allows_buy(market, market.no_token, float(na[0]), size):
                             continue
                         await self._submit_fok_pair(market, float(ya[0]), float(na[0]), size)
                 await asyncio.sleep(STRATEGY_INTERVAL_SEC)
@@ -829,7 +853,7 @@ class TradingEngine:
                             if net_edge < EXTERNAL_MIN_EDGE:
                                 continue
                             size = min(float(ask[1]), MAX_USDC_PER_ORDER / float(ask[0]))
-                            if not self.risk.allows_buy(market, token_id, float(ask[0]), size):
+                            if not self._allows_buy(market, token_id, float(ask[0]), size):
                                 continue
                             # py_clob_client_v2 exposes FAK, not IOC; FAK cancels any unfilled remainder.
                             await self._submit_limit(market, token_id, "BUY", float(ask[0]), size, OrderType.FAK)
@@ -872,7 +896,7 @@ class TradingEngine:
                                 if current:
                                     await self._cancel_order(current.order_id)
                                     self.open_orders.pop(key, None)
-                                if side == "BUY" and not self.risk.allows_buy(market, token_id, float(target), QUOTE_SIZE):
+                                if side == "BUY" and not self._allows_buy(market, token_id, float(target), QUOTE_SIZE):
                                     continue
                                 quote_size = QUOTE_SIZE
                                 if side == "SELL":
@@ -987,8 +1011,8 @@ class TradingEngine:
                     try:
                         await self._cancel_order(order.order_id)
                     except Exception:
-                        LOG.exception("Failed to pull quote after stale book: %s", order.order_id)
-                    finally:
+                        LOG.exception("Failed to pull stale-book quote; retaining it for retry: %s", order.order_id)
+                    else:
                         self.open_orders.pop(key, None)
             marks: dict[str, float] = {}
             for token in self.token_market:
