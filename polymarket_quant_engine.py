@@ -48,6 +48,7 @@ MAX_DAILY_LOSS_USDC = float(os.getenv("MAX_DAILY_LOSS_USDC", "50"))
 STALE_BOOK_TIMEOUT_SEC = float(os.getenv("STALE_BOOK_TIMEOUT_SEC", "30"))
 ARB_MIN_EDGE = float(os.getenv("ARB_MIN_EDGE", "0.02"))
 EXTERNAL_MIN_EDGE = float(os.getenv("EXTERNAL_MIN_EDGE", "0.03"))
+EXTERNAL_FAIR_MAX_AGE_SEC = float(os.getenv("EXTERNAL_FAIR_MAX_AGE_SEC", "30"))
 SKEW_FACTOR = float(os.getenv("SKEW_FACTOR", "0.001"))
 QUOTE_SIZE = float(os.getenv("QUOTE_SIZE", "5"))
 MIN_QUOTE_SPREAD = float(os.getenv("MIN_QUOTE_SPREAD", "0.02"))
@@ -316,7 +317,7 @@ class TradingEngine:
         self.markets: dict[str, Market] = {}
         self.books: dict[str, OrderBook] = {}
         self.token_market: dict[str, Market] = {}
-        self.external_fair_yes: dict[str, float] = {}
+        self.external_fair_yes: dict[str, tuple[float, float]] = {}
         self.portfolio = Portfolio()
         self.risk = RiskManager(self.portfolio)
         self.open_orders: dict[str, TrackedOrder] = {}
@@ -542,7 +543,17 @@ class TradingEngine:
 
     async def publish_external_fair(self, condition_id: str, probability: float) -> None:
         if 0.0 < probability < 1.0 and condition_id in self.markets:
-            self.external_fair_yes[condition_id] = probability
+            self.external_fair_yes[condition_id] = (probability, time.monotonic())
+
+    def _fresh_external_fair(self, condition_id: str) -> float | None:
+        value = self.external_fair_yes.get(condition_id)
+        if value is None:
+            return None
+        probability, updated_at = value
+        if time.monotonic() - updated_at > EXTERNAL_FAIR_MAX_AGE_SEC:
+            self.external_fair_yes.pop(condition_id, None)
+            return None
+        return probability
 
     def _fresh_top(self, token_id: str) -> tuple[tuple[Decimal, Decimal] | None, tuple[Decimal, Decimal] | None] | None:
         book = self.books.get(token_id)
@@ -638,7 +649,7 @@ class TradingEngine:
             try:
                 if not self.risk.halted:
                     for market in list(self.markets.values()):
-                        fair = self.external_fair_yes.get(market.condition_id)
+                        fair = self._fresh_external_fair(market.condition_id)
                         if fair is None:
                             continue
                         for token_id, probability in ((market.yes_token, fair), (market.no_token, 1.0 - fair)):
@@ -665,7 +676,7 @@ class TradingEngine:
             try:
                 if not self.risk.halted:
                     for market in list(self.markets.values()):
-                        fair = self.external_fair_yes.get(market.condition_id)
+                        fair = self._fresh_external_fair(market.condition_id)
                         if fair is None:
                             fair = self.books.get(market.yes_token, OrderBook()).microprice
                         if fair is None:
