@@ -21,7 +21,7 @@
 - On user-stream loss, live strategies pause and the engine cancels all orders. After reconnect, recent authenticated trade history is replayed idempotently by trade ID and open orders are checked before strategies resume. Planned resubscriptions retain still-live quotes tracked by this process; unexpected active-market orders keep the engine paused.
 - Added fee-inclusive average cost, realized/unrealized PnL, conservative best-bid marking, a daily loss breaker over realized plus unrealized PnL, and pending maker-buy exposure in inventory checks.
 - Added rotating JSONL logs and periodic execution telemetry.
-- Added an atomic, wallet-bound live risk-state checkpoint for realized daily PnL and sticky safety halts. A corrupt or mismatched checkpoint fails closed; the state directory is git-ignored.
+- Added an atomic, wallet-bound live risk-state checkpoint for realized daily PnL and safety halts. A corrupt or mismatched checkpoint fails closed; daily-loss halts clear only on a later-date restart, while failed-trade halts require manual reconciliation and state-file reset. The state directory is git-ignored.
 
 ## Remaining limits and assumptions
 
