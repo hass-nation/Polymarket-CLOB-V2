@@ -584,6 +584,7 @@ class TradingEngine:
                                     task.cancel()
                             if refresh in done:
                                 self._user_resubscribe.clear()
+                                self._user_stream_ready.clear()
                                 refresh = asyncio.create_task(self._user_resubscribe.wait())
                                 break
                             message = receive.result()
@@ -622,6 +623,8 @@ class TradingEngine:
         def trade_time(trade: dict[str, Any]) -> int:
             return int(_number(trade.get("timestamp", trade.get("match_time", 0))))
         for trade in sorted((item for item in trades if isinstance(item, dict)), key=trade_time):
+            # REST trade rows may omit the websocket event discriminator.
+            trade.setdefault("event_type", "TRADE")
             await self._handle_user_message(json.dumps(trade))
         orders = await self._sdk_call(self.client.get_open_orders)
         active_ids = {str(order.get("id", order.get("orderID", order.get("order_id", ""))))
