@@ -23,7 +23,7 @@ Copy-Item .env.example .env
 python -m unittest discover -s tests -v
 ```
 
-Paper mode is the default and needs no wallet credentials. Keep `DRY_RUN=true`; it reads live public Gamma/CLOB metadata and market WebSockets while simulating taker intents. The authenticated user stream and live order submission remain disabled. Start it with:
+Paper mode is the default and needs no wallet credentials. Keep `DRY_RUN=true`; it reads live public Gamma/CLOB metadata and market WebSockets while simulating taker intents. The authenticated user stream remains disabled unless you opt in with `PAPER_USER_STREAM=true` and provide wallet credentials. That option keeps order submission simulated while exercising authenticated stream reconnect and account recovery. Start it with:
 
 ```powershell
 python .\polymarket_quant_engine.py
@@ -48,7 +48,7 @@ Configured guardrails include per-order notional, per-outcome and net inventory,
 ## Paper-trade checklist
 
 1. Run `python -m unittest discover -s tests -v`.
-2. Confirm `.env` still says `DRY_RUN=true`; wallet credentials are not needed for paper mode.
+2. Confirm `.env` still says `DRY_RUN=true`; wallet credentials are not needed for public-stream paper mode. For authenticated user-stream recovery, also set `PAPER_USER_STREAM=true` and provide `POLY_PRIVATE_KEY` plus `POLY_FUNDER_ADDRESS`.
 3. Start `python .\polymarket_quant_engine.py` and confirm market discovery, book snapshots, and periodic `execution_metrics` JSONL records.
 4. Confirm order-intent records show tick-aligned prices, minimum-size acceptance, fee-adjusted strategy edges and simulated status. Paper mode never calls `post_order`.
 5. Interrupt with Ctrl+C and confirm the shutdown log reports order cancellation; in paper mode it logs that cancellation would occur.
