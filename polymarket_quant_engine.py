@@ -29,6 +29,7 @@ from py_clob_client_v2 import (
     PartialCreateOrderOptions,
     PostOrdersArgs,
     Side,
+    TradeParams,
 )
 
 load_dotenv()
@@ -363,6 +364,9 @@ class TradingEngine:
         self._http: httpx.AsyncClient | None = None
         self._market_resubscribe = asyncio.Event()
         self._user_resubscribe = asyncio.Event()
+        self._user_stream_ready = asyncio.Event()
+        self._user_stream_ever_connected = False
+        self._last_user_trade_ts = int(time.time())
         self._trading_started_at = time.monotonic()
 
     async def initialize_client(self) -> None:
@@ -546,6 +550,7 @@ class TradingEngine:
     async def user_stream(self) -> None:
         if DRY_RUN:
             LOG.info("DRY_RUN enabled; authenticated user stream is disabled")
+            self._user_stream_ready.set()
             await self.stop_event.wait()
             return
         if self.client is None or self.client.creds is None:
@@ -562,6 +567,10 @@ class TradingEngine:
                         "auth": {"apiKey": creds.api_key, "secret": creds.api_secret,
                                  "passphrase": creds.api_passphrase},
                     }))
+                    if self._user_stream_ever_connected:
+                        await self._recover_user_stream_gap()
+                    self._user_stream_ready.set()
+                    self._user_stream_ever_connected = True
                     delay = 1.0
                     heartbeat = asyncio.create_task(self._heartbeat(ws))
                     refresh = asyncio.create_task(self._user_resubscribe.wait())
@@ -590,12 +599,36 @@ class TradingEngine:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                was_ready = self._user_stream_ready.is_set()
+                self._user_stream_ready.clear()
+                if was_ready and not self.stop_event.is_set():
+                    LOG.error("Authenticated stream lost; pausing strategies and cancelling orders before recovery")
+                    await self._cancel_all()
                 LOG.warning("User stream disconnected (%s); reconnecting in %.1fs", exc, delay)
                 try:
                     await asyncio.wait_for(self.stop_event.wait(), timeout=delay)
                 except TimeoutError:
                     pass
                 delay = min(delay * 2, MAX_RECONNECT_DELAY_SEC)
+
+    async def _recover_user_stream_gap(self) -> None:
+        """Replay authenticated trade history missed while the user WS was down."""
+        if self.client is None:
+            raise RuntimeError("Cannot recover user stream without the authenticated client")
+        after = max(0, self._last_user_trade_ts - 2)
+        trades = await self._sdk_call(self.client.get_trades, TradeParams(after=after))
+        if not isinstance(trades, list):
+            raise RuntimeError("CLOB trade-history response was not a complete list")
+        def trade_time(trade: dict[str, Any]) -> int:
+            return int(_number(trade.get("timestamp", trade.get("match_time", 0))))
+        for trade in sorted((item for item in trades if isinstance(item, dict)), key=trade_time):
+            await self._handle_user_message(json.dumps(trade))
+        orders = await self._sdk_call(self.client.get_open_orders)
+        active_ids = {str(order.get("id", order.get("orderID", order.get("order_id", ""))))
+                      for order in orders if isinstance(order, dict)}
+        self.open_orders = {key: order for key, order in self.open_orders.items() if order.order_id in active_ids}
+        LOG.info("User stream recovered: replayed %d recent trades; retained %d live tracked orders",
+                 len(trades), len(self.open_orders))
 
     async def _handle_user_message(self, raw: str) -> None:
         if raw.strip().upper() in {"PONG", "PING", ""}:
@@ -625,6 +658,9 @@ class TradingEngine:
                 continue
 
             trade_id = str(event.get("id", event.get("trade_id", event.get("tradeId", ""))))
+            timestamp = int(_number(event.get("timestamp", event.get("match_time", 0))))
+            if timestamp > 0:
+                self._last_user_trade_ts = max(self._last_user_trade_ts, timestamp)
             status = str(event.get("status", "")).upper().replace("TRADE_STATUS_", "")
             if not trade_id:
                 LOG.warning("Ignoring user trade event without an id")
@@ -809,7 +845,7 @@ class TradingEngine:
     async def strategy_binary_arbitrage(self) -> None:
         while not self.stop_event.is_set():
             try:
-                if not self.risk.halted:
+                if not self.risk.halted and self._user_stream_ready.is_set():
                     for market in list(self.markets.values()):
                         yes, no = self._fresh_top(market.yes_token), self._fresh_top(market.no_token)
                         if not yes or not no or not yes[1] or not no[1]:
@@ -838,7 +874,7 @@ class TradingEngine:
     async def strategy_external_sniper(self) -> None:
         while not self.stop_event.is_set():
             try:
-                if not self.risk.halted:
+                if not self.risk.halted and self._user_stream_ready.is_set():
                     for market in list(self.markets.values()):
                         fair = self._fresh_external_fair(market.condition_id)
                         if fair is None:
@@ -868,7 +904,7 @@ class TradingEngine:
     async def strategy_market_maker(self) -> None:
         while not self.stop_event.is_set():
             try:
-                if not self.risk.halted:
+                if not self.risk.halted and self._user_stream_ready.is_set():
                     for market in list(self.markets.values()):
                         fair = self._fresh_external_fair(market.condition_id)
                         if fair is None:
@@ -927,7 +963,7 @@ class TradingEngine:
         await self._sdk_call(self.client.cancel, order_id)
 
     async def _kill_switch(self) -> None:
-        if not self.risk.halted:
+        if not self.risk.halted and self._user_stream_ready.is_set():
             return
         LOG.critical("KILL SWITCH: %s", self.risk.reason)
         await self._cancel_all()
