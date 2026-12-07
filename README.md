@@ -43,7 +43,7 @@ All strategies read the same in-memory orderbooks and portfolio. Dynamic tick si
 
 Paper mode is enabled by default. For live submission only, configure `POLY_PRIVATE_KEY` and `POLY_FUNDER_ADDRESS` in the local `.env`; never commit real credentials. Set `DRY_RUN=false` only after independent review of fees, balance/allowances, order state recovery, and account reconciliation.
 
-Configured guardrails include per-order notional, per-outcome and net inventory, stale-book quote pulls, and a daily loss breaker using realized plus conservative best-bid marked unrealized PnL. Tracked resting maker buys count toward pending inventory exposure. A matched trade event updates inventory once; a later failed lifecycle event halts strategies and calls `cancel_all()` for manual reconciliation. SIGINT/SIGTERM also cancel all open orders.
+Configured guardrails include per-order notional, per-outcome and net inventory, stale-book quote pulls, and a daily loss breaker using realized plus conservative best-bid marked unrealized PnL. Tracked resting maker buys count toward pending inventory exposure. At live startup, the engine loads open positions from Polymarket's Data API and refuses to enable strategies if open CLOB orders exist in a currently tracked market. During a user-stream outage, it pauses strategies, calls `cancel_all()`, and replays recent authenticated trade history before resuming. A later failed trade lifecycle event halts strategies for manual reconciliation. SIGINT/SIGTERM also cancel all open orders.
 
 ## Paper-trade checklist
 
@@ -53,4 +53,4 @@ Configured guardrails include per-order notional, per-outcome and net inventory,
 4. Confirm order-intent records show tick-aligned prices, minimum-size acceptance, fee-adjusted strategy edges and simulated status. Paper mode never calls `post_order`.
 5. Interrupt with Ctrl+C and confirm the shutdown log reports order cancellation; in paper mode it logs that cancellation would occur.
 
-The engine is not live-validated here. Before live use, add account/order-state reconciliation after reconnect, verify wallet balances and allowances, monitor settlement finality, and compare fee/PnL estimates against confirmed account trades.
+The engine is not live-validated here. Startup position data comes from the public Data API and is not a substitute for on-chain/account reconciliation; the daily loss accumulator also resets on process restart. Verify wallet balances and allowances, monitor settlement finality, and compare fee/PnL estimates against confirmed account trades before live use.
