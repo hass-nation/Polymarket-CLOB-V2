@@ -966,7 +966,7 @@ class TradingEngine:
         await self._sdk_call(self.client.cancel, order_id)
 
     async def _kill_switch(self) -> None:
-        if not self.risk.halted and self._user_stream_ready.is_set():
+        if not self.risk.halted:
             return
         LOG.critical("KILL SWITCH: %s", self.risk.reason)
         await self._cancel_all()
