@@ -17,7 +17,7 @@
 - Added bounded active market selection and asynchronous fee metadata loading. Taker strategies fail closed until fee metadata is available.
 - Added pre-sign validation for limit and FOK orders. Book snapshots and tick-change events refresh tick/minimum-size metadata.
 - Normalized legacy and payload-wrapped camelCase/snake_case WebSocket messages, awaited cancelled receive tasks, and deduplicated fills by trade ID. A later FAILED status now halts and cancels all orders so account state can be reconciled.
-- Added fee-inclusive average cost, realized/unrealized PnL, conservative best-bid marking, and a daily loss breaker over realized plus unrealized PnL.
+- Added fee-inclusive average cost, realized/unrealized PnL, conservative best-bid marking, a daily loss breaker over realized plus unrealized PnL, and pending maker-buy exposure in inventory checks.
 - Added rotating JSONL logs and periodic execution telemetry.
 
 ## Remaining limits and assumptions
