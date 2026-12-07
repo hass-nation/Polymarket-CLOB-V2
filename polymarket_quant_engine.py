@@ -458,14 +458,22 @@ class TradingEngine:
             if str(state.get("wallet", "")).lower() != self._state_wallet:
                 raise ValueError("risk-state wallet does not match POLY_FUNDER_ADDRESS")
             stored_day = date.fromisoformat(str(state["day"]))
-            self.portfolio.realized_pnl = float(state.get("realized_pnl", 0.0))
-            self.portfolio.fees_paid = float(state.get("fees_paid", 0.0))
+            realized = float(state.get("realized_pnl", 0.0))
+            fees = float(state.get("fees_paid", 0.0))
+            day_realized = float(state.get("day_realized_pnl", 0.0))
+            if (not all(math.isfinite(value) for value in (realized, fees, day_realized))
+                    or fees < 0):
+                raise ValueError("risk-state contains non-finite or invalid accounting values")
+            reason_value = state.get("risk_reason", "")
+            halted_value = state.get("risk_halted", False)
+            if not isinstance(reason_value, str) or not isinstance(halted_value, bool):
+                raise ValueError("risk-state contains invalid halt fields")
+            self.portfolio.realized_pnl = realized
+            self.portfolio.fees_paid = fees
             self.portfolio.day = date.today()
-            self.portfolio.day_realized_pnl = (
-                float(state.get("day_realized_pnl", 0.0)) if stored_day == date.today() else 0.0
-            )
-            reason = str(state.get("risk_reason", ""))
-            halted = bool(state.get("risk_halted", False))
+            self.portfolio.day_realized_pnl = day_realized if stored_day == date.today() else 0.0
+            reason = reason_value
+            halted = halted_value
             if stored_day != date.today() and reason == "daily realized and unrealized loss limit reached":
                 halted, reason = False, ""
             self.risk.halted, self.risk.reason = halted, reason
