@@ -529,6 +529,8 @@ class TradingEngine:
                                  signature_type=signature_type, funder=funder)
         if not DRY_RUN:
             self._restore_risk_state(funder)
+            # Check write access before any live strategy can become ready.
+            await self._persist_risk_state()
         LOG.info("Derived CLOB L2 credentials for Polygon chain %d", CHAIN_ID)
 
     async def discover_forever(self) -> None:
