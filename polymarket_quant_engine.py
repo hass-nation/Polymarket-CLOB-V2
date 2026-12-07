@@ -303,9 +303,13 @@ class RiskManager:
         return abs(self.portfolio.net_for_market(market) + signed_delta) <= MAX_NET_INVENTORY
 
 
-class ExternalFeedConnector(Protocol):
-    """Implementations publish fair YES probabilities keyed by condition ID."""
+class ExternalProbabilityProvider(Protocol):
+    """Async provider that publishes fair YES probabilities keyed by condition ID."""
     async def run(self, publish: Any, stop: asyncio.Event) -> None: ...
+
+
+# Retain the repository's earlier protocol name for existing connectors.
+ExternalFeedConnector = ExternalProbabilityProvider
 
 
 class ExampleOddsFeedConnector:
