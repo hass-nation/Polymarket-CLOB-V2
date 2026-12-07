@@ -44,6 +44,7 @@ MARKET_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 USER_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/user"
 DATA_API_POSITIONS_URL = "https://data-api.polymarket.com/v2/positions"
 DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() in {"1", "true", "yes", "on"}
+PAPER_USER_STREAM = os.getenv("PAPER_USER_STREAM", "false").strip().lower() in {"1", "true", "yes", "on"}
 MIN_LIQUIDITY_USDC = float(os.getenv("MIN_LIQUIDITY_USDC", "10000"))
 MIN_VOLUME_24H_USDC = float(os.getenv("MIN_VOLUME_24H_USDC", "1000"))
 MAX_USDC_PER_ORDER = float(os.getenv("MAX_USDC_PER_ORDER", "25"))
@@ -441,7 +442,7 @@ class TradingEngine:
         LOG.info("Initial account inventory synchronized: %d open token positions", len(positions))
 
     async def initialize_client(self) -> None:
-        if DRY_RUN:
+        if DRY_RUN and not PAPER_USER_STREAM:
             LOG.info("DRY_RUN enabled; skipping authenticated CLOB client initialization")
             return
         private_key = os.getenv("POLY_PRIVATE_KEY", "").strip()
@@ -619,8 +620,8 @@ class TradingEngine:
                     self.books.setdefault(token, OrderBook()).tick_size = market.tick_size
 
     async def user_stream(self) -> None:
-        if DRY_RUN:
-            LOG.info("DRY_RUN enabled; authenticated user stream is disabled")
+        if DRY_RUN and self.client is None:
+            LOG.info("DRY_RUN enabled; authenticated user stream is disabled (set PAPER_USER_STREAM=true to opt in)")
             self._user_stream_ready.set()
             await self.stop_event.wait()
             return
@@ -715,6 +716,10 @@ class TradingEngine:
         unresolved = tracked_market_orders(orders)
         if unresolved:
             # Disconnect handling already requests a global cancel; retry and verify before resuming.
+            if DRY_RUN:
+                raise RuntimeError(
+                    f"{len(unresolved)} active-market order(s) appeared during paper mode; strategies stay paused"
+                )
             await self._sdk_call(self.client.cancel_all)
             orders = await self._sdk_call(self.client.get_open_orders)
             if not isinstance(orders, list) or any(not isinstance(order, dict) for order in orders):
