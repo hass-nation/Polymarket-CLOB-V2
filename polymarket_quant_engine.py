@@ -403,9 +403,10 @@ class TradingEngine:
             token = str(row.get("asset", row.get("asset_id", row.get("token_id", ""))))
             if not token:
                 raise RuntimeError("Position row is missing its outcome token id")
-            quantity = _number(row.get("size"))
-            average_cost = _number(row.get("avgPrice", row.get("avg_price")))
-            if quantity < 0 or average_cost < 0 or average_cost > 1:
+            quantity = _number(row.get("size"), default=float("nan"))
+            average_cost = _number(row.get("avgPrice", row.get("avg_price")), default=float("nan"))
+            if (not math.isfinite(quantity) or not math.isfinite(average_cost)
+                    or quantity < 0 or average_cost < 0 or average_cost > 1):
                 raise RuntimeError(f"Invalid position values returned for token {token}")
             if quantity > 0:
                 positions[token] = Position(quantity=quantity, average_cost=average_cost)
@@ -693,11 +694,31 @@ class TradingEngine:
             trade.setdefault("event_type", "TRADE")
             await self._handle_user_message(json.dumps(trade))
         orders = await self._sdk_call(self.client.get_open_orders)
+        if not isinstance(orders, list) or any(not isinstance(order, dict) for order in orders):
+            raise RuntimeError("CLOB open-orders recovery returned an invalid payload")
+        active_tokens = set(self.token_market)
+        def tracked_market_orders(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [
+                order for order in items
+                if str(order.get("asset_id", order.get("assetId", order.get("token_id", "")))) in active_tokens
+            ]
+        unresolved = tracked_market_orders(orders)
+        if unresolved:
+            # Disconnect handling already requests a global cancel; retry and verify before resuming.
+            await self._sdk_call(self.client.cancel_all)
+            orders = await self._sdk_call(self.client.get_open_orders)
+            if not isinstance(orders, list) or any(not isinstance(order, dict) for order in orders):
+                raise RuntimeError("CLOB open-orders recovery returned an invalid payload after cancel_all")
+            unresolved = tracked_market_orders(orders)
+            if unresolved:
+                raise RuntimeError(
+                    f"{len(unresolved)} active-market order(s) remain after cancel_all; strategies stay paused"
+                )
         active_ids = {str(order.get("id", order.get("orderID", order.get("order_id", ""))))
-                      for order in orders if isinstance(order, dict)}
+                      for order in orders}
         self.open_orders = {key: order for key, order in self.open_orders.items() if order.order_id in active_ids}
-        LOG.info("User stream recovered: replayed %d recent trades; retained %d live tracked orders",
-                 len(trades), len(self.open_orders))
+        LOG.info("User stream recovered: replayed %d recent trades; no unmanaged active-market orders remain",
+                 len(trades))
 
     async def _handle_user_message(self, raw: str) -> None:
         if raw.strip().upper() in {"PONG", "PING", ""}:
