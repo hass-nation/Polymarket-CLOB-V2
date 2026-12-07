@@ -17,7 +17,7 @@
 - Added bounded active market selection and asynchronous fee metadata loading. Taker strategies fail closed until fee metadata is available.
 - Added pre-sign validation for limit and FOK orders. Book snapshots and tick-change events refresh tick/minimum-size metadata.
 - Normalized legacy and payload-wrapped camelCase/snake_case WebSocket messages, awaited cancelled receive tasks, and deduplicated fills by trade ID. A later FAILED status now halts and cancels all orders so account state can be reconciled.
-- Live startup seeds open positions from the public Data API v2 (`/v2/positions`, `token_id`, `current_size`, `avg_price`) and remains strategy-gated until authenticated user WebSocket setup succeeds. It refuses startup when untracked orders exist in currently tracked markets.
+- Live startup seeds open positions from the public Data API v2 (`/v2/positions`, `token_id`, `current_size`, `avg_price`) and remains strategy-gated until authenticated user WebSocket setup succeeds. `PAPER_USER_STREAM=true` enables the same read-only stream/recovery path while `DRY_RUN=true` keeps all order intents simulated. It refuses startup when untracked orders exist in currently tracked markets.
 - On user-stream loss, live strategies pause and the engine cancels all orders. After reconnect, recent authenticated trade history is replayed idempotently by trade ID and current open orders are reconciled before strategies resume.
 - Added fee-inclusive average cost, realized/unrealized PnL, conservative best-bid marking, a daily loss breaker over realized plus unrealized PnL, and pending maker-buy exposure in inventory checks.
 - Added rotating JSONL logs and periodic execution telemetry.
