@@ -1,16 +1,18 @@
-# Polymarket Quant Engine
+# Polymarket CLOB V2 Quant Engine
 
-An asynchronous Python 3.11+ research engine with Gamma market discovery, CLOB market and user WebSockets, an in-memory L2 book, and three independently scheduled strategy loops.
+An asynchronous research engine that discovers liquid binary markets, shares an in-memory L2 book across three strategies, tracks inventory/PnL, and emits console plus rotating JSONL telemetry.
 
-The engine is **paper mode by default**. It is an engineering scaffold, not a production execution guarantee or investment recommendation. Review event schemas and account configuration against current Polymarket documentation before use. The requested `py_clob_client_v2` package is currently marked deprecated by its upstream repository; this project keeps it because that was an explicit SDK constraint.
+This remains a research scaffold. It is not a production execution guarantee or investment recommendation. The CLOB SDK is synchronous, so SDK calls are sent to worker threads; Gamma and public CLOB metadata use `httpx.AsyncClient`.
 
-## Included
+## Layout
 
-- `polymarket_quant_engine.py`: scanner, market and user streams, risk controls, strategies, inventory/PnL tracking, and shutdown.
-- `requirements.txt`: V2 CLOB client, `httpx`, `websockets`, and dotenv.
+- `polymarket_quant_engine.py`: orchestration, discovery, websocket handlers, strategies, risk and metrics.
+- `engine_math.py`: orderbook, microprice, fee, skew and order-validation helpers.
+- `tests/test_engine_math.py`: standard-library unit tests.
 - `.env.example`: safe configuration template.
+- `AUDIT.md`: code audit, changes, and remaining limitations.
 
-## Setup
+## Setup and paper run
 
 ```powershell
 py -3.11 -m venv .venv
@@ -18,41 +20,37 @@ py -3.11 -m venv .venv
 python -m pip install --upgrade pip
 pip install -r requirements.txt
 Copy-Item .env.example .env
+python -m unittest discover -s tests -v
 ```
 
-Paper mode is enabled by default and does not require wallet credentials. Keep `DRY_RUN=true` to use public market data and simulated order intents. The authenticated user stream and live order submission are disabled in this mode.
-
-For live execution only, set `POLY_PRIVATE_KEY` and `POLY_FUNDER_ADDRESS` in `.env` using a dedicated wallet. Do not paste a private key into source code, terminal commands, issue reports, or GitHub. `POLY_FUNDER_ADDRESS` is the proxy wallet/funder associated with the account. Set `DRY_RUN=false` only after reviewing the code and risk controls.
-
-Run:
+Paper mode is the default and needs no wallet credentials. Keep `DRY_RUN=true`; it reads live public Gamma/CLOB metadata and market WebSockets while simulating taker intents. The authenticated user stream and live order submission remain disabled. Start it with:
 
 ```powershell
-python polymarket_quant_engine.py
+python .\polymarket_quant_engine.py
 ```
 
-## Strategies and semantics
+Logs go to the console and `logs/execution.jsonl` (rotated at 10 MiB, five backups by default). The JSONL metrics include book update age, spread, estimated spread capture, fills per order intent, inventory skew, PnL and fees. Book update age is local receive-time staleness, not measured network transit latency.
 
-1. **Binary sum arbitrage:** observes both best asks, checks the edge, sizes to displayed top-of-book quantities and the per-order USDC cap, then submits both FOK legs in one CLOB batch request. A batch request is not a guarantee that both legs settle atomically; the engine cannot eliminate leg risk if venue matching/execution differs.
-2. **External probability sniper:** the `ExternalFeedConnector` interface accepts condition-ID keyed fair YES probabilities. Signals older than `EXTERNAL_FAIR_MAX_AGE_SEC` are discarded. `ExampleOddsFeedConnector` shows vig removal from two decimal odds. Connect a real, licensed feed in `fetch_odds()`. The CLOB SDK exposes FAK (fill available quantity and cancel the remainder), which provides the requested IOC-style behavior; it does not expose an `IOC` enum.
-3. **Inventory-skewed maker:** uses a fresh external probability when present, otherwise YES-book microprice; derives complementary NO fair value, rounds to the market tick, and keeps one virtual/resting bid and ask per outcome. Existing orders are replaced only after the target changes by at least one tick.
+## Strategies
 
-All SDK operations, including L1 credential derivation and trading/cancellation methods, run through `asyncio.to_thread` so synchronous SDK HTTP calls do not block the event loop. Public Gamma requests use `httpx.AsyncClient`. Market and user WebSockets have application-level `PING` frames every 10 seconds and exponential reconnect backoff.
+1. **Binary sum arbitrage:** checks both best asks and subtracts both protocol taker-fee estimates before comparing net edge with `ARB_MIN_EDGE`. It submits two FOK orders in one batch request. A batch submission does not guarantee the two legs settle atomically; leg risk remains.
+2. **External fair-value sniper:** accepts condition-ID keyed YES probabilities from `ExternalProbabilityProvider` / `ExternalFeedConnector`, rejects expired inputs, and checks edge after estimated taker fees. The sample odds connector is intentionally empty until connected to a licensed feed. The V2 Python client uses `OrderType.FAK` (fill available quantity and cancel the rest); it does not expose an `OrderType.IOC` enum.
+3. **Inventory-skewed market maker:** uses fresh external fair value or YES-book size-weighted microprice, shifts the reservation price by net YES-minus-NO inventory, and posts two-sided GTC orders with `post_only=True`. It replaces a quote only after a one-tick move.
 
-## Paper-testing checklist
+All strategies read the same in-memory orderbooks and portfolio. Dynamic tick size and minimum order size are taken from market metadata/book snapshots; orders fail closed if minimum-size metadata is unavailable or the price is not aligned to the current tick.
 
-- [ ] Use a fresh copy of `.env.example`; verify `DRY_RUN=true` and never commit `.env`.
-- [ ] Confirm the process discovers markets and receives book snapshots before evaluating strategies.
-- [ ] Confirm logs show order intents with token, side, price, size, tick, order type, and post-only flag; dry-run must not call `post_order`.
-- [ ] Exercise a synthetic two-sided odds feed and verify the vig-free probability, external edge threshold, and FAK intent.
-- [ ] Check that maker quotes stay inside 0-1, respect the market tick and size limits, and only reprice after a tick move.
-- [ ] Review inventory and simulated fills; then interrupt with Ctrl+C and confirm open quotes are cleared.
-- [ ] Before live use, implement and independently verify venue-specific fill reconciliation, fee accounting, mark-to-market loss limits, subscription scale limits, stale-book fail-closed behavior, order state recovery, and alerting. DRY_RUN simulates taker fills and does not model queue position, partial fills, latency, fees, or settlement.
+## Risk and account setup
 
-## Important limits
+Paper mode is enabled by default. For live submission only, configure `POLY_PRIVATE_KEY` and `POLY_FUNDER_ADDRESS` in the local `.env`; never commit real credentials. Set `DRY_RUN=false` only after independent review of fees, balance/allowances, order state recovery, and account reconciliation.
 
-- `py_clob_client_v2` is synchronous and upstream now marks the package deprecated. The adapter isolates it from the async loop but cannot remove SDK limitations.
-- The default odds connector intentionally returns no odds until wired to a provider.
-- The simulated dry-run assumes taker fills at the observed quote and does not fill virtual maker orders.
-- User WebSocket event interpretation and PnL accounting are best-effort scaffolding; reconcile positions and fills with the CLOB before any live deployment.
-- Daily-loss tracking currently uses realized PnL. It does not include open-position mark-to-market losses or fees.
+Configured guardrails include per-order notional, per-outcome and net inventory, stale-book quote pulls, and a daily loss breaker using realized plus conservative best-bid marked unrealized PnL. A matched trade event updates inventory once; a later failed lifecycle event halts strategies and calls `cancel_all()` for manual reconciliation. SIGINT/SIGTERM also cancel all open orders.
 
+## Paper-trade checklist
+
+1. Run `python -m unittest discover -s tests -v`.
+2. Confirm `.env` still says `DRY_RUN=true`; wallet credentials are not needed for paper mode.
+3. Start `python .\polymarket_quant_engine.py` and confirm market discovery, book snapshots, and periodic `execution_metrics` JSONL records.
+4. Confirm order-intent records show tick-aligned prices, minimum-size acceptance, fee-adjusted strategy edges and simulated status. Paper mode never calls `post_order`.
+5. Interrupt with Ctrl+C and confirm the shutdown log reports order cancellation; in paper mode it logs that cancellation would occur.
+
+The engine is not live-validated here. Before live use, add account/order-state reconciliation after reconnect, verify wallet balances and allowances, monitor settlement finality, and compare fee/PnL estimates against confirmed account trades.
