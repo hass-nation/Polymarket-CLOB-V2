@@ -17,6 +17,8 @@
 - Added bounded active market selection and asynchronous fee metadata loading. Taker strategies fail closed until fee metadata is available.
 - Added pre-sign validation for limit and FOK orders. Book snapshots and tick-change events refresh tick/minimum-size metadata.
 - Normalized legacy and payload-wrapped camelCase/snake_case WebSocket messages, awaited cancelled receive tasks, and deduplicated fills by trade ID. A later FAILED status now halts and cancels all orders so account state can be reconciled.
+- Live startup seeds open positions from the public Data API and remains strategy-gated until authenticated user WebSocket setup succeeds. It refuses startup when untracked orders exist in currently tracked markets.
+- On user-stream loss, live strategies pause and the engine cancels all orders. After reconnect, recent authenticated trade history is replayed idempotently by trade ID and current open orders are reconciled before strategies resume.
 - Added fee-inclusive average cost, realized/unrealized PnL, conservative best-bid marking, a daily loss breaker over realized plus unrealized PnL, and pending maker-buy exposure in inventory checks.
 - Added rotating JSONL logs and periodic execution telemetry.
 
@@ -27,7 +29,10 @@
 - FOK batching does not remove leg risk. A later failed user trade halts the process but does not silently rewrite prior inventory; perform account reconciliation before restarting.
 - Metrics report local book-update age, not true network transit latency. “Estimated spread capture” uses the current local microprice as a mark.
 - `MAX_ACTIVE_MARKETS` defaults to 50 to bound subscriptions and metadata requests; tune only after checking venue limits and machine capacity.
-- The code has not been live-traded. Unit tests are supplied but were not executable in this turn because the local execution environment was unavailable.
+- Position seeding depends on the Data API's current open-position view and is not a full ledger reconciliation. The daily loss accumulator resets on process restart, and resolved/closed-position PnL is not rebuilt.
+- Existing orders in active tracked markets deliberately block live startup instead of being cancelled or adopted. Orders in other markets are outside this engine's managed scope.
+- A user-stream outage triggers account-wide `cancel_all()`. The trade-history replay repairs fills missed by this process, but cannot guarantee atomic two-leg FOK execution or reconcile an already FAILED trade; that still requires manual account reconciliation.
+- The code has not been live-traded. Unit tests are supplied but have not been run in this turn.
 
 ## Primary references checked
 
