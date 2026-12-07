@@ -30,7 +30,11 @@ class OrderBook:
     @staticmethod
     def _levels(rows: list[dict[str, Any]]) -> dict[Decimal, Decimal]:
         result: dict[Decimal, Decimal] = {}
+        if not isinstance(rows, list):
+            return result
         for row in rows:
+            if not isinstance(row, dict):
+                continue
             price = _decimal(row.get("price"))
             size = _decimal(row.get("size"))
             if price is not None and size is not None and 0 < price < 1 and size > 0:
