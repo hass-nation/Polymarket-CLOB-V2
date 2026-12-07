@@ -20,7 +20,9 @@ pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-Fill in `.env` using a dedicated, funded Polymarket wallet. Do not paste a private key into source code, terminal commands, issue reports, or GitHub. `POLY_FUNDER_ADDRESS` is the proxy wallet/funder associated with the account. Keep `DRY_RUN=true`.
+Paper mode is enabled by default and does not require wallet credentials. Keep `DRY_RUN=true` to use public market data and simulated order intents. The authenticated user stream and live order submission are disabled in this mode.
+
+For live execution only, set `POLY_PRIVATE_KEY` and `POLY_FUNDER_ADDRESS` in `.env` using a dedicated wallet. Do not paste a private key into source code, terminal commands, issue reports, or GitHub. `POLY_FUNDER_ADDRESS` is the proxy wallet/funder associated with the account. Set `DRY_RUN=false` only after reviewing the code and risk controls.
 
 Run:
 
