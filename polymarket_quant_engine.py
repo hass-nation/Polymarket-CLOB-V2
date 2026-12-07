@@ -414,7 +414,7 @@ class TradingEngine:
         if self.client is None:
             raise RuntimeError("Live inventory sync requires an authenticated CLOB client")
         open_orders = await self._sdk_call(self.client.get_open_orders)
-        if not isinstance(open_orders, list):
+        if not isinstance(open_orders, list) or any(not isinstance(order, dict) for order in open_orders):
             raise RuntimeError("CLOB open-orders endpoint returned an invalid payload")
         active_tokens = set(self.token_market)
         untracked = [
