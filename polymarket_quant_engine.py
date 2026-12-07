@@ -713,27 +713,38 @@ class TradingEngine:
                 order for order in items
                 if str(order.get("asset_id", order.get("assetId", order.get("token_id", "")))) in active_tokens
             ]
-        unresolved = tracked_market_orders(orders)
+        active_ids = {
+            str(order.get("id", order.get("orderID", order.get("order_id", ""))))
+            for order in orders
+        }
+        known_ids = {tracked.order_id for tracked in self.open_orders.values()}
+        unresolved = [
+            order for order in tracked_market_orders(orders)
+            if str(order.get("id", order.get("orderID", order.get("order_id", "")))) not in known_ids
+        ]
         if unresolved:
-            # Disconnect handling already requests a global cancel; retry and verify before resuming.
+            # Unexpected orders are unsafe; clear the account and verify before strategies resume.
             if DRY_RUN:
                 raise RuntimeError(
-                    f"{len(unresolved)} active-market order(s) appeared during paper mode; strategies stay paused"
+                    f"{len(unresolved)} untracked active-market order(s) appeared during paper mode; strategies stay paused"
                 )
             await self._sdk_call(self.client.cancel_all)
             orders = await self._sdk_call(self.client.get_open_orders)
             if not isinstance(orders, list) or any(not isinstance(order, dict) for order in orders):
                 raise RuntimeError("CLOB open-orders recovery returned an invalid payload after cancel_all")
-            unresolved = tracked_market_orders(orders)
-            if unresolved:
+            remaining = tracked_market_orders(orders)
+            if remaining:
                 raise RuntimeError(
-                    f"{len(unresolved)} active-market order(s) remain after cancel_all; strategies stay paused"
+                    f"{len(remaining)} active-market order(s) remain after cancel_all; strategies stay paused"
                 )
-        active_ids = {str(order.get("id", order.get("orderID", order.get("order_id", ""))))
-                      for order in orders}
+            self.open_orders.clear()
+            active_ids = {
+                str(order.get("id", order.get("orderID", order.get("order_id", ""))))
+                for order in orders
+            }
         self.open_orders = {key: order for key, order in self.open_orders.items() if order.order_id in active_ids}
-        LOG.info("User stream recovered: replayed %d recent trades; no unmanaged active-market orders remain",
-                 len(trades))
+        LOG.info("User stream recovered: replayed %d recent trades; retained %d tracked orders",
+                 len(trades), len(self.open_orders))
 
     async def _handle_user_message(self, raw: str) -> None:
         if raw.strip().upper() in {"PONG", "PING", ""}:
