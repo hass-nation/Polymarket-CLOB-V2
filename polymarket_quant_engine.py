@@ -42,7 +42,7 @@ CLOB_HOST = "https://clob.polymarket.com"
 GAMMA_URL = "https://gamma-api.polymarket.com/markets"
 MARKET_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 USER_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/user"
-DATA_API_POSITIONS_URL = "https://data-api.polymarket.com/positions"
+DATA_API_POSITIONS_URL = "https://data-api.polymarket.com/v2/positions"
 DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() in {"1", "true", "yes", "on"}
 MIN_LIQUIDITY_USDC = float(os.getenv("MIN_LIQUIDITY_USDC", "10000"))
 MIN_VOLUME_24H_USDC = float(os.getenv("MIN_VOLUME_24H_USDC", "1000"))
@@ -377,34 +377,44 @@ class TradingEngine:
         user = os.getenv("POLY_FUNDER_ADDRESS", "").strip()
         if not user:
             raise RuntimeError("Live inventory sync requires POLY_FUNDER_ADDRESS")
-        offset = 0
         rows: list[dict[str, Any]] = []
-        page_size = 500
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
         while True:
-            response = await self._http.get(
-                DATA_API_POSITIONS_URL,
-                params={"user": user, "limit": page_size, "offset": offset, "sizeThreshold": 0},
-            )
+            params: dict[str, Any] = {
+                "user": user, "limit": 500, "filter_type": "TOKENS", "filter_amount": 0,
+            }
+            if cursor:
+                params["cursor"] = cursor
+            response = await self._http.get(DATA_API_POSITIONS_URL, params=params)
             response.raise_for_status()
-            page = response.json()
-            if not isinstance(page, list):
-                raise RuntimeError("Polymarket positions endpoint returned an invalid payload")
+            payload = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                raise RuntimeError("Polymarket v2 positions endpoint returned an invalid payload")
+            page = payload["data"]
             if any(not isinstance(item, dict) for item in page):
                 raise RuntimeError("Polymarket positions endpoint returned a malformed row")
             rows.extend(page)
-            if len(page) < page_size:
+            pagination = payload.get("pagination")
+            if not isinstance(pagination, dict):
+                raise RuntimeError("Polymarket positions response is missing pagination metadata")
+            next_cursor = pagination.get("next_cursor")
+            if not pagination.get("has_more") or not next_cursor:
                 break
-            offset += len(page)
-            if offset >= 10000:
-                raise RuntimeError("Position pagination safety limit reached; refusing to trade on partial inventory")
+            cursor = str(next_cursor)
+            if cursor in seen_cursors:
+                raise RuntimeError("Polymarket positions pagination cursor repeated; refusing partial inventory")
+            seen_cursors.add(cursor)
+            if len(seen_cursors) >= 100:
+                raise RuntimeError("Position pagination safety limit reached; refusing partial inventory")
 
         positions: dict[str, Position] = {}
         for row in rows:
-            token = str(row.get("asset", row.get("asset_id", row.get("token_id", ""))))
+            token = str(row.get("token_id", row.get("asset", row.get("asset_id", ""))))
             if not token:
                 raise RuntimeError("Position row is missing its outcome token id")
-            quantity = _number(row.get("size"), default=float("nan"))
-            average_cost = _number(row.get("avgPrice", row.get("avg_price")), default=float("nan"))
+            quantity = _number(row.get("current_size", row.get("size")), default=float("nan"))
+            average_cost = _number(row.get("avg_price", row.get("avgPrice")), default=float("nan"))
             if (not math.isfinite(quantity) or not math.isfinite(average_cost)
                     or quantity < 0 or average_cost < 0 or average_cost > 1):
                 raise RuntimeError(f"Invalid position values returned for token {token}")
