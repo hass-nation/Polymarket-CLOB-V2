@@ -15,6 +15,7 @@ import signal
 import time
 from dataclasses import dataclass, field
 from datetime import date
+from pathlib import Path
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from typing import Any, Protocol
 
@@ -43,6 +44,7 @@ GAMMA_URL = "https://gamma-api.polymarket.com/markets"
 MARKET_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 USER_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/user"
 DATA_API_POSITIONS_URL = "https://data-api.polymarket.com/v2/positions"
+RISK_STATE_FILE = os.getenv("RISK_STATE_FILE", "state/risk_state.json")
 DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() in {"1", "true", "yes", "on"}
 PAPER_USER_STREAM = os.getenv("PAPER_USER_STREAM", "false").strip().lower() in {"1", "true", "yes", "on"}
 MIN_LIQUIDITY_USDC = float(os.getenv("MIN_LIQUIDITY_USDC", "10000"))
@@ -369,6 +371,8 @@ class TradingEngine:
         self._user_stream_ready = asyncio.Event()
         self._user_stream_ever_connected = False
         self._last_user_trade_ts = int(time.time())
+        self._risk_state_lock = asyncio.Lock()
+        self._state_wallet = ""
         self._trading_started_at = time.monotonic()
 
     async def _sync_initial_positions(self) -> None:
@@ -441,6 +445,73 @@ class TradingEngine:
         self.portfolio.positions = positions
         LOG.info("Initial account inventory synchronized: %d open token positions", len(positions))
 
+    def _restore_risk_state(self, wallet: str) -> None:
+        """Restore daily loss accounting and sticky halts for this funder wallet."""
+        path = Path(RISK_STATE_FILE)
+        self._state_wallet = wallet.lower()
+        if not path.exists():
+            return
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(state, dict) or state.get("schema_version") != 1:
+                raise ValueError("unsupported risk-state schema")
+            if str(state.get("wallet", "")).lower() != self._state_wallet:
+                raise ValueError("risk-state wallet does not match POLY_FUNDER_ADDRESS")
+            stored_day = date.fromisoformat(str(state["day"]))
+            self.portfolio.realized_pnl = float(state.get("realized_pnl", 0.0))
+            self.portfolio.fees_paid = float(state.get("fees_paid", 0.0))
+            self.portfolio.day = date.today()
+            self.portfolio.day_realized_pnl = (
+                float(state.get("day_realized_pnl", 0.0)) if stored_day == date.today() else 0.0
+            )
+            reason = str(state.get("risk_reason", ""))
+            halted = bool(state.get("risk_halted", False))
+            if stored_day != date.today() and reason == "daily realized and unrealized loss limit reached":
+                halted, reason = False, ""
+            self.risk.halted, self.risk.reason = halted, reason
+        except Exception as exc:
+            raise RuntimeError(f"Cannot safely restore risk state from {path}: {exc}") from exc
+        LOG.info(
+            "Restored risk state for %s: day PnL %.4f; halted=%s",
+            self._state_wallet, self.portfolio.day_realized_pnl, self.risk.halted,
+        )
+
+    def _write_risk_state(self, payload: dict[str, Any]) -> None:
+        path = Path(RISK_STATE_FILE)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        with temporary.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, separators=(",", ":"), sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+
+    async def _persist_risk_state(self) -> None:
+        if DRY_RUN:
+            return
+        if not self._state_wallet:
+            raise RuntimeError("Risk-state wallet has not been initialized")
+        async with self._risk_state_lock:
+            payload = {
+                "schema_version": 1,
+                "wallet": self._state_wallet,
+                "day": self.portfolio.day.isoformat(),
+                "day_realized_pnl": self.portfolio.day_realized_pnl,
+                "realized_pnl": self.portfolio.realized_pnl,
+                "fees_paid": self.portfolio.fees_paid,
+                "risk_halted": self.risk.halted,
+                "risk_reason": self.risk.reason,
+            }
+            try:
+                await asyncio.to_thread(self._write_risk_state, payload)
+            except Exception as exc:
+                self.risk.halted = True
+                self.risk.reason = "persistent risk-state write failed"
+                LOG.exception("Risk state could not be persisted; stopping live trading")
+                await self._cancel_all()
+                self.stop_event.set()
+                raise RuntimeError("Risk-state persistence failed") from exc
+
     async def initialize_client(self) -> None:
         if DRY_RUN and not PAPER_USER_STREAM:
             LOG.info("DRY_RUN enabled; skipping authenticated CLOB client initialization")
@@ -456,6 +527,8 @@ class TradingEngine:
         creds = await asyncio.to_thread(l1_client.create_or_derive_api_key)
         self.client = ClobClient(CLOB_HOST, chain_id=CHAIN_ID, key=private_key, creds=creds,
                                  signature_type=signature_type, funder=funder)
+        if not DRY_RUN:
+            self._restore_risk_state(funder)
         LOG.info("Derived CLOB L2 credentials for Polygon chain %d", CHAIN_ID)
 
     async def discover_forever(self) -> None:
@@ -785,6 +858,7 @@ class TradingEngine:
                 self.risk.halted = True
                 self.risk.reason = f"trade {trade_id or 'unknown'} failed after matching; reconcile account state"
                 LOG.critical("User trade failed; stopping strategies and cancelling orders: %s", trade_id)
+                await self._persist_risk_state()
                 await self._kill_switch()
                 continue
             if status not in {"MATCHED", "MATCHED_NOT_BROADCASTED", "MINED", "CONFIRMED"}:
@@ -831,7 +905,9 @@ class TradingEngine:
                 )
             if trade_id:
                 self.portfolio.seen_trade_ids.add(trade_id)
-            if self.risk.check_daily_loss(self.portfolio.unrealized_pnl):
+            loss_limit_hit = self.risk.check_daily_loss(self.portfolio.unrealized_pnl)
+            await self._persist_risk_state()
+            if loss_limit_hit:
                 await self._kill_switch()
 
     async def publish_external_fair(self, condition_id: str, probability: float) -> None:
@@ -1174,6 +1250,7 @@ class TradingEngine:
                 marks[token] = float(book.best_bid[0]) if book and book.is_fresh(STALE_BOOK_TIMEOUT_SEC, now) and book.best_bid else 0.0
             self.portfolio.revalue(marks)
             if self.risk.check_daily_loss(self.portfolio.unrealized_pnl):
+                await self._persist_risk_state()
                 await self._kill_switch()
             await asyncio.sleep(1)
 
