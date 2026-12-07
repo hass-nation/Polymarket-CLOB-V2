@@ -410,6 +410,22 @@ class TradingEngine:
             if quantity > 0:
                 positions[token] = Position(quantity=quantity, average_cost=average_cost)
 
+        if self.client is None:
+            raise RuntimeError("Live inventory sync requires an authenticated CLOB client")
+        open_orders = await self._sdk_call(self.client.get_open_orders)
+        if not isinstance(open_orders, list):
+            raise RuntimeError("CLOB open-orders endpoint returned an invalid payload")
+        active_tokens = set(self.token_market)
+        untracked = [
+            order for order in open_orders
+            if isinstance(order, dict)
+            and str(order.get("asset_id", order.get("assetId", order.get("token_id", "")))) in active_tokens
+        ]
+        if untracked:
+            raise RuntimeError(
+                f"{len(untracked)} existing open order(s) touch active markets; cancel or reconcile them before live trading"
+            )
+
         self.portfolio.positions = positions
         LOG.info("Initial account inventory synchronized: %d open token positions", len(positions))
 
