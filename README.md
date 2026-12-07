@@ -43,7 +43,7 @@ All strategies read the same in-memory orderbooks and portfolio. Dynamic tick si
 
 Paper mode is enabled by default. For live submission only, configure `POLY_PRIVATE_KEY` and `POLY_FUNDER_ADDRESS` in the local `.env`; never commit real credentials. Set `DRY_RUN=false` only after independent review of fees, balance/allowances, order state recovery, and account reconciliation.
 
-Configured guardrails include per-order notional, per-outcome and net inventory, stale-book quote pulls, and a daily loss breaker using realized plus conservative best-bid marked unrealized PnL. A matched trade event updates inventory once; a later failed lifecycle event halts strategies and calls `cancel_all()` for manual reconciliation. SIGINT/SIGTERM also cancel all open orders.
+Configured guardrails include per-order notional, per-outcome and net inventory, stale-book quote pulls, and a daily loss breaker using realized plus conservative best-bid marked unrealized PnL. Tracked resting maker buys count toward pending inventory exposure. A matched trade event updates inventory once; a later failed lifecycle event halts strategies and calls `cancel_all()` for manual reconciliation. SIGINT/SIGTERM also cancel all open orders.
 
 ## Paper-trade checklist
 
