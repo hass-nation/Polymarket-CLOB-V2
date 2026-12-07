@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import signal
@@ -20,6 +21,7 @@ from typing import Any, Protocol
 import httpx
 import websockets
 from dotenv import load_dotenv
+from engine_math import OrderBook, inventory_reservation_price, taker_fee_usdc, validate_order_values
 from py_clob_client_v2 import (
     ClobClient,
     OrderArgs,
@@ -49,6 +51,9 @@ STALE_BOOK_TIMEOUT_SEC = float(os.getenv("STALE_BOOK_TIMEOUT_SEC", "30"))
 ARB_MIN_EDGE = float(os.getenv("ARB_MIN_EDGE", "0.02"))
 EXTERNAL_MIN_EDGE = float(os.getenv("EXTERNAL_MIN_EDGE", "0.03"))
 EXTERNAL_FAIR_MAX_AGE_SEC = float(os.getenv("EXTERNAL_FAIR_MAX_AGE_SEC", "30"))
+MAX_ACTIVE_MARKETS = max(1, int(os.getenv("MAX_ACTIVE_MARKETS", "50")))
+METRICS_INTERVAL_SEC = max(1.0, float(os.getenv("METRICS_INTERVAL_SEC", "10")))
+JSONL_LOG_PATH = os.getenv("JSONL_LOG_PATH", "logs/execution.jsonl")
 SKEW_FACTOR = float(os.getenv("SKEW_FACTOR", "0.001"))
 QUOTE_SIZE = float(os.getenv("QUOTE_SIZE", "5"))
 MIN_QUOTE_SPREAD = float(os.getenv("MIN_QUOTE_SPREAD", "0.02"))
@@ -63,6 +68,39 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s | %(message)s",
 )
 LOG = logging.getLogger("polymarket_quant_engine")
+
+
+class JsonLineFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        payload = {
+            "timestamp": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        event = getattr(record, "event", None)
+        if isinstance(event, dict):
+            payload.update(event)
+        return json.dumps(payload, separators=(",", ":"), default=str)
+
+
+def configure_jsonl_logging() -> None:
+    if any(isinstance(handler, RotatingFileHandler) for handler in LOG.handlers):
+        return
+    directory = os.path.dirname(JSONL_LOG_PATH)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    handler = RotatingFileHandler(
+        JSONL_LOG_PATH,
+        maxBytes=max(1024, int(os.getenv("JSONL_LOG_MAX_BYTES", "10485760"))),
+        backupCount=max(1, int(os.getenv("JSONL_LOG_BACKUPS", "5"))),
+        encoding="utf-8",
+    )
+    handler.setFormatter(JsonLineFormatter())
+    LOG.addHandler(handler)
+
+
+configure_jsonl_logging()
 
 
 def _json_list(value: Any) -> list[Any]:
@@ -92,6 +130,10 @@ class Market:
     question: str = ""
     liquidity_usdc: float = 0.0
     volume_24h_usdc: float = 0.0
+    min_order_size: Decimal | None = None
+    fee_rate: float | None = None
+    fee_exponent: float | None = None
+    fee_info_loaded: bool = False
 
     @property
     def token_ids(self) -> tuple[str, str]:
@@ -140,58 +182,20 @@ class GammaScanner:
                         question=str(row.get("question") or ""),
                         liquidity_usdc=liquidity,
                         volume_24h_usdc=volume,
+                        min_order_size=(
+                            Decimal(str(row.get("orderMinSize", row.get("minimum_order_size", row.get("min_order_size")))))
+                            if row.get("orderMinSize", row.get("minimum_order_size", row.get("min_order_size"))) is not None
+                            and _number(row.get("orderMinSize", row.get("minimum_order_size", row.get("min_order_size")))) > 0
+                            else None
+                        ),
                     ))
                 except Exception as exc:
                     LOG.debug("Skipping malformed Gamma market: %s", exc)
             if len(rows) < 500:
                 break
             offset += len(rows)
-        LOG.info("Gamma scan found %d eligible binary markets", len(output))
-        return output
-
-
-@dataclass(slots=True)
-class OrderBook:
-    """Local L2 book. Price keys are decimals to preserve tick exactness."""
-    bids: dict[Decimal, Decimal] = field(default_factory=dict)
-    asks: dict[Decimal, Decimal] = field(default_factory=dict)
-    updated_at: float = 0.0
-    has_snapshot: bool = False
-
-    def snapshot(self, bids: list[dict[str, Any]], asks: list[dict[str, Any]]) -> None:
-        self.bids = {Decimal(str(x["price"])): Decimal(str(x["size"])) for x in bids if _number(x.get("size")) > 0}
-        self.asks = {Decimal(str(x["price"])): Decimal(str(x["size"])) for x in asks if _number(x.get("size")) > 0}
-        self.updated_at = time.monotonic()
-        self.has_snapshot = True
-
-    def delta(self, side: str, price: Any, size: Any) -> None:
-        levels = self.bids if str(side).upper() in {"BUY", "BID", "BIDS"} else self.asks
-        p, q = Decimal(str(price)), Decimal(str(size))
-        if q <= 0:
-            levels.pop(p, None)
-        else:
-            levels[p] = q
-        self.updated_at = time.monotonic()
-
-    @property
-    def best_bid(self) -> tuple[Decimal, Decimal] | None:
-        p = max(self.bids, default=None)
-        return (p, self.bids[p]) if p is not None else None
-
-    @property
-    def best_ask(self) -> tuple[Decimal, Decimal] | None:
-        p = min(self.asks, default=None)
-        return (p, self.asks[p]) if p is not None else None
-
-    @property
-    def microprice(self) -> float | None:
-        bid, ask = self.best_bid, self.best_ask
-        if not bid or not ask or bid[1] + ask[1] <= 0:
-            return None
-        return float((ask[0] * bid[1] + bid[0] * ask[1]) / (bid[1] + ask[1]))
-
-    def is_fresh(self, now: float | None = None) -> bool:
-        return self.has_snapshot and (time.monotonic() if now is None else now) - self.updated_at <= STALE_BOOK_TIMEOUT_SEC
+        LOG.info("Gamma scan found %d eligible binary markets; selecting top %d", len(output), MAX_ACTIVE_MARKETS)
+        return output[:MAX_ACTIVE_MARKETS]
 
 
 @dataclass(slots=True)
@@ -201,12 +205,14 @@ class Position:
 
 
 class Portfolio:
-    """Track per-token inventory, FIFO-like average cost, and realized PnL."""
+    """Track token inventory, fee-inclusive average cost, and mark-to-market PnL."""
 
     def __init__(self) -> None:
         self.positions: dict[str, Position] = {}
         self.realized_pnl = 0.0
         self.day_realized_pnl = 0.0
+        self.unrealized_pnl = 0.0
+        self.fees_paid = 0.0
         self.day = date.today()
         self.seen_trade_ids: set[str] = set()
         self.token_outcomes: dict[str, str] = {}
@@ -222,25 +228,43 @@ class Portfolio:
     def net_for_market(self, market: Market) -> float:
         return self.positions.get(market.yes_token, Position()).quantity - self.positions.get(market.no_token, Position()).quantity
 
-    def apply_fill(self, token_id: str, side: str, quantity: float, price: float) -> float:
+    def apply_fill(self, token_id: str, side: str, quantity: float, price: float, fee_usdc: float = 0.0) -> float:
         if date.today() != self.day:
             self.day, self.day_realized_pnl = date.today(), 0.0
+        if quantity <= 0 or not 0 < price < 1 or fee_usdc < 0:
+            return 0.0
         position = self.positions.setdefault(token_id, Position())
-        qty = max(0.0, quantity)
+        qty = quantity
         realized = 0.0
         if side.upper() == "BUY":
             new_qty = position.quantity + qty
-            position.average_cost = ((position.quantity * position.average_cost) + qty * price) / new_qty if new_qty else 0.0
+            position.average_cost = (
+                position.quantity * position.average_cost + qty * price + fee_usdc
+            ) / new_qty if new_qty else 0.0
             position.quantity = new_qty
         else:
             sold = min(qty, position.quantity)
-            realized = sold * (price - position.average_cost)
+            if sold <= 0:
+                return 0.0
+            allocated_fee = fee_usdc * sold / qty
+            realized = sold * (price - position.average_cost) - allocated_fee
             position.quantity -= sold
             if position.quantity <= 1e-9:
                 position.quantity, position.average_cost = 0.0, 0.0
+            fee_usdc = allocated_fee
+        self.fees_paid += fee_usdc
         self.realized_pnl += realized
         self.day_realized_pnl += realized
         return realized
+
+    def revalue(self, marks: dict[str, float]) -> float:
+        if date.today() != self.day:
+            self.day, self.day_realized_pnl = date.today(), 0.0
+        self.unrealized_pnl = sum(
+            position.quantity * (marks.get(token, 0.0) - position.average_cost)
+            for token, position in self.positions.items()
+        )
+        return self.unrealized_pnl
 
 
 @dataclass(slots=True)
@@ -259,13 +283,14 @@ class RiskManager:
         self.halted = False
         self.reason = ""
 
-    def check_daily_loss(self) -> bool:
-        if self.portfolio.day_realized_pnl <= -abs(MAX_DAILY_LOSS_USDC):
-            self.halted, self.reason = True, "daily realized loss limit reached"
+    def check_daily_loss(self, unrealized_pnl: float = 0.0) -> bool:
+        total_day_pnl = self.portfolio.day_realized_pnl + unrealized_pnl
+        if total_day_pnl <= -abs(MAX_DAILY_LOSS_USDC):
+            self.halted, self.reason = True, "daily realized and unrealized loss limit reached"
         return self.halted
 
     def allows_buy(self, market: Market, token_id: str, price: float, size: float) -> bool:
-        if self.halted or self.check_daily_loss() or price <= 0 or size <= 0:
+        if self.halted or self.check_daily_loss(self.portfolio.unrealized_pnl) or price <= 0 or size <= 0:
             return False
         if price * size > MAX_USDC_PER_ORDER + 1e-9:
             return False
@@ -318,6 +343,7 @@ class TradingEngine:
         self.books: dict[str, OrderBook] = {}
         self.token_market: dict[str, Market] = {}
         self.external_fair_yes: dict[str, tuple[float, float]] = {}
+        self.metrics = {"orders": 0, "fills": 0, "spread_capture_sum": 0.0, "spread_capture_count": 0}
         self.portfolio = Portfolio()
         self.risk = RiskManager(self.portfolio)
         self.open_orders: dict[str, TrackedOrder] = {}
@@ -351,6 +377,16 @@ class TradingEngine:
         while not self.stop_event.is_set():
             try:
                 found = await scanner.scan()
+                previous_markets = self.markets
+                for market in found:
+                    previous = previous_markets.get(market.condition_id)
+                    if previous:
+                        market.fee_rate = previous.fee_rate
+                        market.fee_exponent = previous.fee_exponent
+                        market.fee_info_loaded = previous.fee_info_loaded
+                        if market.min_order_size is None:
+                            market.min_order_size = previous.min_order_size
+                await self._load_fee_metadata(found)
                 old_tokens = set(self.token_market)
                 self.markets = {m.condition_id: m for m in found}
                 self.token_market = {token: market for market in found for token in market.token_ids}
@@ -374,6 +410,32 @@ class TradingEngine:
             except TimeoutError:
                 pass
 
+    async def _load_fee_metadata(self, markets: list[Market]) -> None:
+        """Fetch public fee parameters asynchronously; taker strategies fail closed if unavailable."""
+        assert self._http is not None
+        semaphore = asyncio.Semaphore(8)
+
+        async def fetch(market: Market) -> None:
+            if market.fee_info_loaded:
+                return
+            async with semaphore:
+                try:
+                    response = await self._http.get(f"{CLOB_HOST}/clob-markets/{market.condition_id}")
+                    response.raise_for_status()
+                    payload = response.json()
+                    fee_data = payload.get("fd") or {}
+                    rate = _number(fee_data.get("r", 0.0), default=-1.0) if isinstance(fee_data, dict) else -1.0
+                    exponent = _number(fee_data.get("e", 0.0), default=-1.0) if isinstance(fee_data, dict) else -1.0
+                    if rate < 0 or exponent < 0:
+                        raise ValueError("invalid CLOB fee metadata")
+                    market.fee_rate = rate
+                    market.fee_exponent = exponent
+                    market.fee_info_loaded = True
+                except Exception as exc:
+                    LOG.warning("Fee metadata unavailable for %s: %s", market.condition_id, exc)
+
+        await asyncio.gather(*(fetch(market) for market in markets))
+
     async def _heartbeat(self, ws: Any) -> None:
         while True:
             await asyncio.sleep(WS_PING_INTERVAL_SEC)
@@ -392,6 +454,7 @@ class TradingEngine:
                     delay = 1.0
                     heartbeat = asyncio.create_task(self._heartbeat(ws))
                     refresh = asyncio.create_task(self._market_resubscribe.wait())
+                    receive: asyncio.Task[Any] | None = None
                     try:
                         while not self.stop_event.is_set():
                             receive = asyncio.create_task(ws.recv())
@@ -408,8 +471,11 @@ class TradingEngine:
                                 message = message.decode()
                             await self._handle_market_message(message)
                     finally:
-                        heartbeat.cancel()
-                        refresh.cancel()
+                        pending_tasks = [task for task in (heartbeat, refresh, receive) if task is not None]
+                        for task in pending_tasks:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*pending_tasks, return_exceptions=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -421,7 +487,7 @@ class TradingEngine:
                 delay = min(delay * 2, MAX_RECONNECT_DELAY_SEC)
 
     async def _handle_market_message(self, raw: str) -> None:
-        if raw in {"PONG", "PING", ""}:
+        if raw.strip().upper() in {"PONG", "PING", ""}:
             return
         try:
             decoded = json.loads(raw)
@@ -429,24 +495,42 @@ class TradingEngine:
             LOG.debug("Ignoring non-JSON market frame")
             return
         messages = decoded if isinstance(decoded, list) else [decoded]
-        for msg in messages:
-            if not isinstance(msg, dict):
+        for event in messages:
+            if not isinstance(event, dict):
                 continue
-            kind = msg.get("event_type", msg.get("type"))
+            payload = event.get("payload") if isinstance(event.get("payload"), dict) else event
+            kind = str(event.get("event_type") or event.get("type") or payload.get("event_type") or "").lower()
+            if kind in {"market", "user"}:
+                kind = str(payload.get("event_type") or payload.get("type") or "").lower()
             if kind == "book":
-                token = str(msg.get("asset_id", ""))
-                if token in self.token_market:
-                    self.books.setdefault(token, OrderBook()).snapshot(msg.get("bids", []), msg.get("asks", []))
-            elif kind == "price_change":
-                for change in msg.get("price_changes", msg.get("changes", [])):
-                    token = str(change.get("asset_id", msg.get("asset_id", "")))
-                    if token in self.token_market:
-                        self.books.setdefault(token, OrderBook()).delta(change.get("side", ""), change.get("price"), change.get("size"))
-            elif kind == "tick_size_change":
-                token = str(msg.get("asset_id", ""))
+                token = str(payload.get("asset_id", payload.get("assetId", "")))
                 market = self.token_market.get(token)
                 if market:
-                    market.tick_size = Decimal(str(msg.get("new_tick_size", market.tick_size)))
+                    tick = payload.get("tick_size", payload.get("tickSize"))
+                    minimum = payload.get("min_order_size", payload.get("minOrderSize"))
+                    self.books.setdefault(token, OrderBook()).snapshot(
+                        payload.get("bids", []), payload.get("asks", []),
+                        tick_size=tick, min_order_size=minimum,
+                    )
+                    if tick is not None:
+                        market.tick_size = Decimal(str(tick))
+                    if minimum is not None and _number(minimum) > 0:
+                        market.min_order_size = Decimal(str(minimum))
+            elif kind == "price_change":
+                changes = payload.get("price_changes", payload.get("priceChanges", payload.get("changes", [])))
+                for change in changes:
+                    token = str(change.get("asset_id", change.get("assetId", payload.get("asset_id", payload.get("assetId", "")))))
+                    if token in self.token_market:
+                        self.books.setdefault(token, OrderBook()).delta(
+                            change.get("side", ""), change.get("price"), change.get("size")
+                        )
+            elif kind == "tick_size_change":
+                token = str(payload.get("asset_id", payload.get("assetId", "")))
+                market = self.token_market.get(token)
+                new_tick = payload.get("new_tick_size", payload.get("newTickSize"))
+                if market and new_tick is not None:
+                    market.tick_size = Decimal(str(new_tick))
+                    self.books.setdefault(token, OrderBook()).tick_size = market.tick_size
 
     async def user_stream(self) -> None:
         if DRY_RUN:
@@ -470,6 +554,7 @@ class TradingEngine:
                     delay = 1.0
                     heartbeat = asyncio.create_task(self._heartbeat(ws))
                     refresh = asyncio.create_task(self._user_resubscribe.wait())
+                    receive: asyncio.Task[Any] | None = None
                     try:
                         while not self.stop_event.is_set():
                             receive = asyncio.create_task(ws.recv())
@@ -486,8 +571,11 @@ class TradingEngine:
                                 message = message.decode()
                             await self._handle_user_message(message)
                     finally:
-                        heartbeat.cancel()
-                        refresh.cancel()
+                        pending_tasks = [task for task in (heartbeat, refresh, receive) if task is not None]
+                        for task in pending_tasks:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*pending_tasks, return_exceptions=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -499,46 +587,88 @@ class TradingEngine:
                 delay = min(delay * 2, MAX_RECONNECT_DELAY_SEC)
 
     async def _handle_user_message(self, raw: str) -> None:
+        if raw.strip().upper() in {"PONG", "PING", ""}:
+            return
         try:
             decoded = json.loads(raw)
         except json.JSONDecodeError:
             return
-        messages = decoded if isinstance(decoded, list) else [decoded]
-        for event in messages:
-            if not isinstance(event, dict):
+        events = decoded if isinstance(decoded, list) else [decoded]
+        for outer in events:
+            if not isinstance(outer, dict):
                 continue
-            event_type = str(event.get("event_type", event.get("type", ""))).upper()
+            event = outer.get("payload") if isinstance(outer.get("payload"), dict) else outer
+            raw_type = str(outer.get("event_type") or outer.get("type") or "").lower()
+            if raw_type in {"user", "trade", "order"}:
+                event_type = str(event.get("event_type") or event.get("type") or raw_type).upper()
+            else:
+                event_type = str(event.get("event_type") or raw_type).upper()
             if event_type == "ORDER":
-                oid = str(event.get("id", event.get("order_id", "")))
+                oid = str(event.get("id", event.get("order_id", event.get("orderId", ""))))
                 status = str(event.get("status", "")).upper()
-                if oid and status in {"CANCELED", "CANCELLED", "MATCHED", "FILLED"}:
-                    self.open_orders.pop(oid, None)
+                event_kind = str(event.get("orderEventType", event.get("order_event_type", ""))).upper()
+                if oid and (status in {"CANCELED", "CANCELLED", "MATCHED", "FILLED"} or event_kind == "CANCELLATION"):
+                    self.open_orders = {key: value for key, value in self.open_orders.items() if value.order_id != oid}
+                continue
             if event_type != "TRADE":
                 continue
-            status = str(event.get("status", "")).upper()
-            if status not in {"MATCHED", "MINED", "CONFIRMED", "RETRYING"}:
+
+            trade_id = str(event.get("id", event.get("trade_id", event.get("tradeId", ""))))
+            status = str(event.get("status", "")).upper().replace("TRADE_STATUS_", "")
+            if not trade_id:
+                LOG.warning("Ignoring user trade event without an id")
                 continue
-            trade_id = str(event.get("id", event.get("trade_id", "")))
+            if status == "FAILED":
+                self.risk.halted = True
+                self.risk.reason = f"trade {trade_id or 'unknown'} failed after matching; reconcile account state"
+                LOG.critical("User trade failed; stopping strategies and cancelling orders: %s", trade_id)
+                await self._kill_switch()
+                continue
+            if status not in {"MATCHED", "MATCHED_NOT_BROADCASTED", "MINED", "CONFIRMED"}:
+                continue
             if trade_id and trade_id in self.portfolio.seen_trade_ids:
                 continue
-            token = str(event.get("asset_id", event.get("token_id", "")))
-            if token not in self.token_market:
-                continue
-            # User events can include maker_orders; normalize each own fill where possible.
-            fills = event.get("maker_orders") or [event]
-            for fill in fills:
-                fill_token = str(fill.get("asset_id", token))
-                if fill_token not in self.token_market:
+
+            trader_side = str(event.get("traderSide", event.get("trader_side", ""))).upper()
+            maker_orders = event.get("makerOrders", event.get("maker_orders")) or []
+            fills: list[tuple[dict[str, Any], bool]]
+            if trader_side == "MAKER" and maker_orders:
+                fills = [(fill, False) for fill in maker_orders if isinstance(fill, dict)]
+            else:
+                fills = [(event, True)]
+
+            for fill, is_taker in fills:
+                token = str(fill.get("asset_id", fill.get("assetId", fill.get("token_id", event.get("asset_id", event.get("assetId", ""))))))
+                market = self.token_market.get(token)
+                if market is None:
                     continue
                 side = str(fill.get("side", event.get("side", "BUY"))).upper()
-                quantity = _number(fill.get("matched_amount", fill.get("size", event.get("size"))))
-                price = _number(fill.get("price", event.get("price")))
-                if quantity > 0 and 0 < price < 1:
-                    pnl = self.portfolio.apply_fill(fill_token, side, quantity, price)
-                    LOG.info("User fill %s %.4f @ %.4f; realized PnL %.4f", side, quantity, price, pnl)
+                quantity = _number(fill.get("matched_amount", fill.get("matchedAmount", fill.get("size", event.get("size", 0)))))
+                price = _number(fill.get("price", event.get("price", 0)))
+                if quantity <= 0 or not 0 < price < 1:
+                    continue
+                fee = 0.0
+                if is_taker:
+                    if market.fee_info_loaded:
+                        fee = taker_fee_usdc(quantity, price, market.fee_rate or 0.0, market.fee_exponent or 0.0)
+                    else:
+                        fee_bps = _number(event.get("feeRateBps", event.get("fee_rate_bps", 0)))
+                        fee = round(quantity * price * fee_bps / 10000, 5)
+                pnl = self.portfolio.apply_fill(token, side, quantity, price, fee)
+                self.metrics["fills"] += 1
+                book = self.books.get(token)
+                mark = book.microprice if book and book.microprice is not None else price
+                capture = quantity * ((mark - price) if side == "BUY" else (price - mark))
+                self.metrics["spread_capture_sum"] += capture
+                self.metrics["spread_capture_count"] += 1
+                LOG.info(
+                    "User fill %s %.4f @ %.4f; fee %.5f; realized PnL %.4f",
+                    side, quantity, price, fee, pnl,
+                    extra={"event": {"event": "fill", "token_id": token, "quantity": quantity, "price": price, "fee_usdc": fee}},
+                )
             if trade_id:
                 self.portfolio.seen_trade_ids.add(trade_id)
-            if self.risk.check_daily_loss():
+            if self.risk.check_daily_loss(self.portfolio.unrealized_pnl):
                 await self._kill_switch()
 
     async def publish_external_fair(self, condition_id: str, probability: float) -> None:
@@ -557,7 +687,7 @@ class TradingEngine:
 
     def _fresh_top(self, token_id: str) -> tuple[tuple[Decimal, Decimal] | None, tuple[Decimal, Decimal] | None] | None:
         book = self.books.get(token_id)
-        if not book or not book.is_fresh():
+        if not book or not book.is_fresh(STALE_BOOK_TIMEOUT_SEC):
             return None
         return book.best_bid, book.best_ask
 
@@ -572,37 +702,65 @@ class TradingEngine:
             raise RuntimeError("CLOB client has not been initialized")
         return await asyncio.to_thread(fn, *args, **kwargs)
 
+    def _minimum_order_size(self, market: Market, token_id: str) -> Decimal | None:
+        book = self.books.get(token_id)
+        return (book.min_order_size if book else None) or market.min_order_size
+
+    def _fee_usdc(self, market: Market, size: float, price: float) -> float | None:
+        if not market.fee_info_loaded:
+            return None
+        return taker_fee_usdc(size, price, market.fee_rate or 0.0, market.fee_exponent or 0.0)
+
+    def _validate_order(self, market: Market, token_id: str, price: float, size: float) -> str | None:
+        minimum = self._minimum_order_size(market, token_id)
+        return validate_order_values(price, size, market.tick_size, minimum, MAX_USDC_PER_ORDER)
+
     async def _submit_limit(self, market: Market, token_id: str, side: str, price: float,
                             size: float, order_type: Any, post_only: bool = False) -> Any:
-        if price <= 0 or price >= 1 or size <= 0 or price * size > MAX_USDC_PER_ORDER + 1e-9:
-            LOG.warning("Rejected order outside price/size/notional guardrails")
+        rejection = self._validate_order(market, token_id, price, size)
+        if rejection:
+            LOG.warning("Rejected %s order for %s: %s", side, token_id, rejection)
             return None
         args = OrderArgs(token_id=token_id, price=price, size=size,
                          side=Side.BUY if side == "BUY" else Side.SELL)
         payload = {"token_id": token_id, "side": side, "price": price, "size": size,
                    "order_type": str(order_type), "post_only": post_only,
                    "tick_size": str(market.tick_size), "market": market.condition_id}
-        LOG.info("Order intent: %s", json.dumps(payload, sort_keys=True))
+        LOG.info("Order intent: %s", json.dumps(payload, sort_keys=True),
+                 extra={"event": {"event": "order_intent", **payload}})
+        self.metrics["orders"] += 1
         if DRY_RUN:
-            # Taker intents are marked as simulated fills. Maker intents rest virtually.
+            # The simulation applies immediate taker fills only; maker orders remain virtual.
             if not post_only:
-                self.portfolio.apply_fill(token_id, side, size, price)
+                fee = self._fee_usdc(market, size, price) or 0.0
+                self.portfolio.apply_fill(token_id, side, size, price, fee)
+                self.metrics["fills"] += 1
             return {"dry_run": True, "orderID": f"dry-{time.time_ns()}", "status": "simulated"}
         assert self.client is not None
         options = PartialCreateOrderOptions(tick_size=str(market.tick_size))
         return await self._sdk_call(self.client.create_and_post_order, args, options, order_type, post_only)
 
     async def _submit_fok_pair(self, market: Market, yes_price: float, no_price: float, size: float) -> Any:
-        """Batch both FOK legs in one CLOB request; never claim atomic settlement."""
+        """Submit both FOK legs in one batch request; settlement is not guaranteed atomic."""
+        for token_id, price in ((market.yes_token, yes_price), (market.no_token, no_price)):
+            rejection = self._validate_order(market, token_id, price, size)
+            if rejection:
+                LOG.warning("Rejected FOK pair for %s: %s", market.condition_id, rejection)
+                return None
+        if not market.fee_info_loaded:
+            LOG.debug("Skipping fee-sensitive FOK pair until fee metadata is available")
+            return None
         intents = [
             OrderArgs(token_id=market.yes_token, price=yes_price, size=size, side=Side.BUY),
             OrderArgs(token_id=market.no_token, price=no_price, size=size, side=Side.BUY),
         ]
         LOG.info("Binary sum FOK pair: %s", json.dumps({"condition_id": market.condition_id,
                  "yes": {"price": yes_price, "size": size}, "no": {"price": no_price, "size": size}}, sort_keys=True))
+        self.metrics["orders"] += 2
         if DRY_RUN:
-            self.portfolio.apply_fill(market.yes_token, "BUY", size, yes_price)
-            self.portfolio.apply_fill(market.no_token, "BUY", size, no_price)
+            self.portfolio.apply_fill(market.yes_token, "BUY", size, yes_price, self._fee_usdc(market, size, yes_price) or 0.0)
+            self.portfolio.apply_fill(market.no_token, "BUY", size, no_price, self._fee_usdc(market, size, no_price) or 0.0)
+            self.metrics["fills"] += 2
             return {"dry_run": True, "status": "simulated_pair"}
         assert self.client is not None
         opts = PartialCreateOrderOptions(tick_size=str(market.tick_size))
@@ -628,7 +786,11 @@ class TradingEngine:
                         if not yes or not no or not yes[1] or not no[1]:
                             continue
                         ya, na = yes[1], no[1]
-                        if float(ya[0] + na[0]) > 1.0 - ARB_MIN_EDGE:
+                        if not market.fee_info_loaded:
+                            continue
+                        fee_per_pair = (self._fee_usdc(market, 1.0, float(ya[0])) or 0.0) + (self._fee_usdc(market, 1.0, float(na[0])) or 0.0)
+                        net_edge = 1.0 - float(ya[0] + na[0]) - fee_per_pair
+                        if net_edge < ARB_MIN_EDGE:
                             continue
                         size = min(float(ya[1]), float(na[1]), MAX_USDC_PER_ORDER / float(ya[0]), MAX_USDC_PER_ORDER / float(na[0]))
                         size = min(size, MAX_NET_INVENTORY)
@@ -657,12 +819,15 @@ class TradingEngine:
                             if not book or not book[1]:
                                 continue
                             ask = book[1]
-                            if probability - float(ask[0]) < EXTERNAL_MIN_EDGE:
+                            if not market.fee_info_loaded:
+                                continue
+                            net_edge = probability - float(ask[0]) - (self._fee_usdc(market, 1.0, float(ask[0])) or 0.0)
+                            if net_edge < EXTERNAL_MIN_EDGE:
                                 continue
                             size = min(float(ask[1]), MAX_USDC_PER_ORDER / float(ask[0]))
                             if not self.risk.allows_buy(market, token_id, float(ask[0]), size):
                                 continue
-                            # FAK is the SDK's fill-and-cancel behavior corresponding to IOC.
+                            # py_clob_client_v2 exposes FAK, not IOC; FAK cancels any unfilled remainder.
                             await self._submit_limit(market, token_id, "BUY", float(ask[0]), size, OrderType.FAK)
                 await asyncio.sleep(STRATEGY_INTERVAL_SEC)
             except asyncio.CancelledError:
@@ -678,11 +843,13 @@ class TradingEngine:
                     for market in list(self.markets.values()):
                         fair = self._fresh_external_fair(market.condition_id)
                         if fair is None:
-                            fair = self.books.get(market.yes_token, OrderBook()).microprice
+                            yes_book = self.books.get(market.yes_token)
+                            if yes_book and yes_book.is_fresh(STALE_BOOK_TIMEOUT_SEC):
+                                fair = yes_book.microprice
                         if fair is None:
                             continue
                         net = self.portfolio.net_for_market(market)
-                        reservation = min(0.99, max(0.01, fair - net * SKEW_FACTOR))
+                        reservation = inventory_reservation_price(fair, net, SKEW_FACTOR)
                         for token_id, token_fair in ((market.yes_token, reservation), (market.no_token, 1 - reservation)):
                             book = self._fresh_top(token_id)
                             if not book or not book[0] or not book[1]:
@@ -759,24 +926,80 @@ class TradingEngine:
             finally:
                 self.open_orders.pop(key, None)
 
+    async def _metrics_reporter(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                now = time.monotonic()
+                latencies: list[float] = []
+                spreads: list[float] = []
+                skews: list[float] = []
+                for market in list(self.markets.values()):
+                    net = self.portfolio.net_for_market(market)
+                    skews.append(net * SKEW_FACTOR)
+                    for token in market.token_ids:
+                        book = self.books.get(token)
+                        if book and book.is_fresh(STALE_BOOK_TIMEOUT_SEC, now):
+                            latency = book.latency_ms(now)
+                            spread = book.spread
+                            if latency is not None:
+                                latencies.append(latency)
+                            if spread is not None:
+                                spreads.append(spread)
+                order_count = max(1, int(self.metrics["orders"]))
+                fill_rate = self.metrics["fills"] / order_count
+                capture_count = max(1, int(self.metrics["spread_capture_count"]))
+                event = {
+                    "event": "execution_metrics",
+                    "active_markets": len(self.markets),
+                    "book_update_age_ms_mean": sum(latencies) / max(1, len(latencies)),
+                    "spread_mean": sum(spreads) / max(1, len(spreads)),
+                    "estimated_spread_capture_usdc_mean": self.metrics["spread_capture_sum"] / capture_count,
+                    "fills_per_order_intent": fill_rate,
+                    "inventory_skew_mean": sum(skews) / max(1, len(skews)),
+                    "yes_inventory": self.portfolio.yes_inventory,
+                    "no_inventory": self.portfolio.no_inventory,
+                    "realized_pnl": self.portfolio.realized_pnl,
+                    "unrealized_pnl": self.portfolio.unrealized_pnl,
+                    "fees_paid": self.portfolio.fees_paid,
+                }
+                LOG.info("Execution metrics", extra={"event": event})
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                LOG.exception("Metrics reporter failed")
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=METRICS_INTERVAL_SEC)
+            except TimeoutError:
+                pass
+
     async def _stale_book_watchdog(self) -> None:
         while not self.stop_event.is_set():
             now = time.monotonic()
-            stale = [t for t in self.token_market if not self.books.get(t) or not self.books[t].is_fresh(now)]
+            stale = [token for token in self.token_market if not self.books.get(token) or not self.books[token].is_fresh(STALE_BOOK_TIMEOUT_SEC, now)]
             # Do not trip during initial connection/snapshot warm-up.
             if time.monotonic() - self._trading_started_at > STALE_BOOK_TIMEOUT_SEC and stale:
                 LOG.error("Stale book circuit breaker: %d subscribed token books stale", len(stale))
                 for key, order in list(self.open_orders.items()):
-                    await self._cancel_order(order.order_id)
-                    self.open_orders.pop(key, None)
-            if self.risk.check_daily_loss():
+                    try:
+                        await self._cancel_order(order.order_id)
+                    except Exception:
+                        LOG.exception("Failed to pull quote after stale book: %s", order.order_id)
+                    finally:
+                        self.open_orders.pop(key, None)
+            marks: dict[str, float] = {}
+            for token in self.token_market:
+                book = self.books.get(token)
+                # Best bid is a conservative liquidation mark for long outcome inventory.
+                marks[token] = float(book.best_bid[0]) if book and book.is_fresh(STALE_BOOK_TIMEOUT_SEC, now) and book.best_bid else 0.0
+            self.portfolio.revalue(marks)
+            if self.risk.check_daily_loss(self.portfolio.unrealized_pnl):
                 await self._kill_switch()
             await asyncio.sleep(1)
 
     async def shutdown(self) -> None:
-        LOG.info("Shutdown requested; cancelling resting quotes")
+        LOG.info("Shutdown requested; cancelling all CLOB orders")
         self.stop_event.set()
-        await self._cancel_tracked_orders()
+        await self._cancel_all()
 
     async def run(self) -> None:
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0), headers={"User-Agent": "polymarket-quant-engine/0.1"})
@@ -797,6 +1020,7 @@ class TradingEngine:
             asyncio.create_task(self.strategy_external_sniper(), name="strategy-sniper"),
             asyncio.create_task(self.strategy_market_maker(), name="strategy-market-maker"),
             asyncio.create_task(self._stale_book_watchdog(), name="risk-watchdog"),
+            asyncio.create_task(self._metrics_reporter(), name="metrics-reporter"),
         ]
         try:
             await self.stop_event.wait()
@@ -805,8 +1029,9 @@ class TradingEngine:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            await self._cancel_tracked_orders()
-            await self._http.aclose()
+            await self._cancel_all()
+            if self._http:
+                await self._http.aclose()
 
 
 async def main() -> None:
